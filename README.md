@@ -139,6 +139,11 @@ However, it only helps debug individual sessions, and doesn't tell sites how the
 ## Open questions
 
 1. How should agent turns relate to [Event Timing's `interactionId`](https://www.w3.org/TR/event-timing/#dom-performanceeventtiming-interactionid), UI updates, and human interventions? Should agentic interactions count for the purposes of [INP](https://developer.mozilla.org/en-US/docs/Glossary/Interaction_to_next_paint)? Tying tool calls to the UI updates they cause may need [AsyncContext](https://github.com/tc39/proposal-async-context)-style task attribution.
+
+   Current browser behavior illustrates both sides of this boundary (see [issue #2](https://github.com/WICG/agent-interaction-measurement/issues/2)):
+   - Automated DOM clicks (WebDriver and Playwright) emit `event` entries with non-zero `interactionId` in Chromium and Firefox (entering INP today), whereas WebKit emits `event` entries with `interactionId === 0` under WebDriver.
+   - `document.modelContext.executeTool()` emits zero `event` entries, so WebMCP tool calls never enter Event Timing or INP today.
+   - Long Animation Frames capture synchronous `executeTool()` work in Chrome 158 and via DevTools CDP in Chromium 159, while async timer continuations lose script attribution without task-context propagation, and Chromium 159's navigation-associated Mojo path currently drops non-rendering LoAF entries and reports `blockingDuration: 0` on rendering `executeTool()` calls ([Chromium issue 593642231](https://issues.chromium.org/issues/593642231), [tentative WPT #66204](https://github.com/web-platform-tests/wpt/pull/66204)).
 2. What APIs should we provide to agent implementations (in-page or external to the browser) to enable them to provide the necessary data?
 3. How can we safely represent agentic interactions that span origins and sites? How can we define the interaction start and end at the origin's boundaries?
 4. Should `caller` distinguish page script invoking tools directly from a page's own Prompt API session invoking them?

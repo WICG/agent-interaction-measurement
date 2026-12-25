@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: the PerformanceToolCallTiming interface</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-interface">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+tool_call_test(async t => {
+  const types = PerformanceObserver.supportedEntryTypes;
+  assert_equals(types.filter(type => type === 'tool-call').length, 1);
+}, 'supportedEntryTypes has "tool-call" once');
+
+tool_call_test(async t => {
+  const code = `postMessage([
+    PerformanceObserver.supportedEntryTypes.includes('tool-call'),
+    'PerformanceToolCallTiming' in self,
+  ])`;
+  const worker = new Worker(URL.createObjectURL(new Blob([code])));
+  t.add_cleanup(() => worker.terminate());
+  const {data} = await new Promise(resolve => worker.onmessage = resolve);
+  assert_array_equals(data, [false, false]);
+}, 'A worker has neither the entry type nor its interface');
+
+tool_call_test(async t => {
+  assert_equals(Object.getPrototypeOf(PerformanceToolCallTiming.prototype),
+                PerformanceEntry.prototype);
+  assert_throws_js(TypeError, () => new PerformanceToolCallTiming());
+}, 'PerformanceToolCallTiming inherits from PerformanceEntry and has no ' +
+   'constructor');
+
+tool_call_test(async t => {
+  for (const name of ['status', 'caller', 'callerOrigin']) {
+    const {get, set, enumerable, configurable} =
+        Object.getOwnPropertyDescriptor(
+            PerformanceToolCallTiming.prototype, name);
+    assert_equals(typeof get, 'function', `${name} has a getter`);
+    assert_equals(set, undefined, `${name} has no setter`);
+    assert_true(enumerable, `${name} is enumerable`);
+    assert_true(configurable, `${name} is configurable`);
+    assert_throws_js(TypeError, () => get.call({}), `${name} checks its this`);
+  }
+}, 'status, caller and callerOrigin are read-only attributes');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const tool = await addTool(t, () => {});
+  await tool.execute();
+  const entry = await recorder.only();
+  assert_true(entry instanceof PerformanceToolCallTiming);
+  assert_equals(Object.prototype.toString.call(entry),
+                '[object PerformanceToolCallTiming]');
+
+  const json = entry.toJSON();
+  for (const name of ['name', 'entryType', 'startTime', 'duration', 'status',
+                      'caller', 'callerOrigin']) {
+    assert_true(Object.hasOwn(json, name), `toJSON() has ${name}`);
+    assert_equals(json[name], entry[name], name);
+  }
+}, 'An entry is a PerformanceToolCallTiming, and toJSON() has its attributes');
+</script>

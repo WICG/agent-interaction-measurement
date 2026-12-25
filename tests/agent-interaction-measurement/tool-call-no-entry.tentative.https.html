@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: calls that do not get an entry</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#calls-without-an-entry">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+const circular = {};
+circular.self = circular;
+
+for (const {description, structured, input} of [
+  {description: 'refers to itself, for a tool with natural language properties',
+   structured: false, input: circular},
+  {description: 'has a function, for a tool without natural language properties',
+   structured: true, input: {value() {}}},
+]) {
+  tool_call_test(async t => {
+    const recorder = new EntryRecorder(t);
+    const tool = await addTool(
+        t, t.unreached_func('the callback ran'), {structured});
+    let failed = false;
+    await tool.execute(input).catch(() => failed = true);
+    assert_true(failed, 'the caller sees the failure');
+    assert_array_equals(await recorder.all(), []);
+  }, `No entry for input that ${description}`);
+}
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const tool = await addTool(t, t.unreached_func('the callback ran'));
+  await promise_rejects_dom(
+      t, 'AbortError', tool.execute({}, {signal: AbortSignal.abort()}));
+  assert_array_equals(await recorder.all(), []);
+}, 'No entry for a call whose signal is already aborted');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const registration = new AbortController();
+  const tool = await addTool(t, t.unreached_func('the callback ran'),
+                             {signal: registration.signal});
+  registration.abort();
+  await promise_rejects_dom(t, 'NotFoundError', tool.execute());
+  assert_array_equals(await recorder.all(), []);
+}, 'No entry for a call to a tool that was unregistered');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const registration = new AbortController();
+  const tool = await addTool(t, t.unreached_func('the callback ran'),
+                             {signal: registration.signal});
+  const call = tool.execute();
+  registration.abort();
+  await promise_rejects_dom(t, 'NotFoundError', call);
+  assert_array_equals(await recorder.all(), []);
+}, 'No entry for a call that is on its way when its tool is unregistered');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const callback = pendingCallback();
+  const tool = await addTool(t, callback.execute);
+  const call = tool.execute();
+  await callback.started;
+  assert_array_equals(await recorder.all(), [], 'entries during the call');
+  callback.fulfil();
+  await call;
+  assert_equals((await recorder.only()).name, tool.name);
+}, 'No entry for a call until it ends');
+
+tool_call_test(async t => {
+  const callbacks = {
+    'toJSON() of the result': iframe => () => ({
+      toJSON() {
+        iframe.remove();
+        return 'result';
+      },
+    }),
+    'a getter of the error': iframe => () => {
+      throw {
+        get message() {
+          iframe.remove();
+          return 'reason';
+        },
+      };
+    },
+  };
+  for (const [reader, makeCallback] of Object.entries(callbacks)) {
+    const iframe = await addFrame(t);
+    const observer = new iframe.contentWindow.PerformanceObserver(() => {});
+    observer.observe({type: 'tool-call'});
+    const tool = await addTool(
+        t, makeCallback(iframe), {win: iframe.contentWindow});
+    let error;
+    await tool.execute().catch(e => error = e);
+    assert_false(iframe.isConnected, `${reader} ran`);
+    assert_equals(error?.name, 'AbortError', `the caller's error, ${reader}`);
+    assert_array_equals(observer.takeRecords(), [], `entries, ${reader}`);
+  }
+}, 'No entry if reading the result or the error removes the tool\'s document');
+
+tool_call_test(async t => {
+  const iframe = await addFrame(t);
+  const observer = new iframe.contentWindow.PerformanceObserver(() => {});
+  observer.observe({type: 'tool-call'});
+  const callback = pendingCallback();
+  const tool = await addTool(
+      t, callback.execute, {win: iframe.contentWindow});
+  let failed = false;
+  const call = tool.execute().catch(() => failed = true);
+  await callback.started;
+  const loaded = new Promise(resolve => iframe.onload = resolve);
+  iframe.contentWindow.location.search = '?next';
+  await loaded;
+  await call;
+  assert_true(failed, 'the caller sees that the tool\'s document is gone');
+  callback.fulfil();
+
+  const recorder = new EntryRecorder(t, iframe.contentWindow);
+  recorder.observer.observe({type: 'tool-call', buffered: true});
+  assert_array_equals(await recorder.all(), [], 'entries of the new document');
+  // An entry for the late result would be there by now.
+  assert_array_equals(observer.takeRecords(), [], 'entries of the old document');
+}, 'No entry if the tool\'s document navigates during the call');
+</script>

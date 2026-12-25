@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: calls with input that the tool cannot receive</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-status">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/get-host-info.sub.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+const {HTTPS_NOTSAMESITE_ORIGIN} = get_host_info();
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const iframe = await addFrame(t, HTTPS_NOTSAMESITE_ORIGIN);
+  let calls = 0;
+  const name = await registerTool(t, () => { ++calls; }, {
+    structured: true,
+    exposedToOrigins: [HTTPS_NOTSAMESITE_ORIGIN],
+  });
+  const before = performance.now();
+  await promise_rejects_dom(t, 'DataCloneError', sendCommand(iframe, 'call', {
+    name,
+    parentOrigin: self.origin,
+    withHandle: true,
+  }));
+  const after = performance.now();
+  assert_equals(calls, 0, 'number of times that the callback ran');
+
+  const entry = await recorder.only();
+  assert_equals(entry.name, name);
+  assert_equals(entry.status, 'invalid-input');
+  assert_equals(entry.duration, 0);
+  assert_not_after(before, entry.startTime, 'the entry starts after the call');
+  assert_not_after(entry.startTime, after,
+                   'the entry starts before the caller gets the error');
+}, 'A call with input that cannot be deserialized gets an entry with no ' +
+   'duration');
+</script>

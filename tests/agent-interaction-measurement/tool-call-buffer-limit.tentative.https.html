@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: the limit of the performance timeline buffer</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-timeline">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+const kMaxBufferSize = 150;
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const early = await addTool(t, () => {});
+  for (let i = 0; i < kMaxBufferSize; ++i) {
+    await early.execute();
+  }
+  const late = await addTool(t, () => {});
+  await late.execute();
+  await late.execute();
+  // This calls one more tool, which doesn't fit either.
+  assert_equals((await recorder.all()).length, kMaxBufferSize + 2,
+                'an observer that was there from the start gets every entry');
+
+  const {entries, droppedEntriesCount} = await new Promise(resolve => {
+    const observer = new PerformanceObserver(
+        (list, _, {droppedEntriesCount}) =>
+            resolve({entries: list.getEntries(), droppedEntriesCount}));
+    observer.observe({type: 'tool-call', buffered: true});
+    t.add_cleanup(() => observer.disconnect());
+  });
+  assert_equals(entries.length, kMaxBufferSize, 'number of buffered entries');
+  assert_true(entries.every(entry => entry.name === early.name),
+              'the first entries are the ones that are kept');
+  assert_equals(droppedEntriesCount, 3);
+}, 'The first 150 entries are buffered, and the others are counted');
+</script>

@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: a call is not an interaction</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#other-entries">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<button id="button">Click</button>
+<script>
+'use strict';
+
+tool_call_test(async t => {
+  assert_implements(window.PerformanceEventTiming,
+                    'Event Timing is not supported');
+  const recorder = new EntryRecorder(t);
+  const events = [];
+  const clicked = Promise.withResolvers();
+  const observer = new PerformanceObserver(list => {
+    events.push(...list.getEntries());
+    if (events.some(entry => entry.name === 'click')) {
+      clicked.resolve();
+    }
+  });
+  observer.observe({type: 'event', durationThreshold: 16});
+  t.add_cleanup(() => observer.disconnect());
+
+  const work = () => {
+    blockMainThread(50);
+    button.textContent += '!';
+  };
+  const tool = await addTool(t, work);
+  await tool.execute();
+  const entry = await recorder.only();
+  assert_not_after(entry.startTime + 50, endOf(entry), 'the duration');
+  assert_equals(performance.interactionCount, 0, 'interactions after the call');
+
+  // The same work in a click does count. Its entry comes after any entry that
+  // the call could have.
+  button.onclick = work;
+  await test_driver.click(button);
+  await clicked.promise;
+  assert_array_equals(
+      events.filter(event => event.startTime < endOf(entry)), [],
+      'event entries that start before the call ends');
+  const click = events.find(entry => entry.name === 'click');
+  assert_greater_than(click.interactionId, 0);
+  assert_equals(performance.interactionCount, 1,
+                'interactions after the click');
+}, 'A call has no Event Timing entry and doesn\'t count as an interaction');
+</script>

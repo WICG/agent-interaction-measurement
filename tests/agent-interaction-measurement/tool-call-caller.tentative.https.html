@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: who made a call</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-caller">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/get-host-info.sub.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+const {HTTPS_NOTSAMESITE_ORIGIN} = get_host_info();
+
+// A user agent can report "unknown" for any call.
+function assert_called_by_page(entry, origin) {
+  assert_implements_optional(entry.caller !== 'unknown',
+                             'the user agent does not say who made the call');
+  assert_equals(entry.caller, 'page');
+  assert_equals(entry.callerOrigin, origin);
+}
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const tool = await addTool(t, () => {});
+  await tool.execute();
+  const {caller, callerOrigin} = await recorder.only();
+  assert_in_array(caller, ['page', 'unknown']);
+  assert_equals(callerOrigin === null, caller !== 'page');
+}, 'callerOrigin is null unless the caller is a page');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const tool = await addTool(t, () => {});
+  await tool.execute();
+  assert_called_by_page(await recorder.only(), self.origin);
+}, 'The caller of a document\'s call to its own tool');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const iframe = await addFrame(t);
+  const tool = await addTool(
+      t, () => {}, {callerWindow: iframe.contentWindow});
+  await tool.execute();
+  assert_called_by_page(await recorder.only(), self.origin);
+}, 'The caller of a call from a same-origin frame');
+
+for (const [status, execute] of Object.entries({
+  'success': () => {},
+  'error': () => Promise.reject(),
+})) {
+  tool_call_test(async t => {
+    const recorder = new EntryRecorder(t);
+    const iframe = await addFrame(t, HTTPS_NOTSAMESITE_ORIGIN);
+    const name = await registerTool(
+        t, execute, {exposedToOrigins: [HTTPS_NOTSAMESITE_ORIGIN]});
+    await sendCommand(iframe, 'call', {name, parentOrigin: self.origin})
+        .catch(() => {});
+    const entry = await recorder.only();
+    assert_equals(entry.status, status);
+    assert_called_by_page(entry, HTTPS_NOTSAMESITE_ORIGIN);
+  }, `The caller of a call from a cross-site frame, with status "${status}"`);
+}
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const callback = pendingCallback();
+  const iframe = await addFrame(t, HTTPS_NOTSAMESITE_ORIGIN);
+  const name = await registerTool(
+      t, callback.execute, {exposedToOrigins: [HTTPS_NOTSAMESITE_ORIGIN]});
+  const call = sendCommand(iframe, 'call', {name, parentOrigin: self.origin});
+  call.catch(() => {});
+  await Promise.race([callback.started, call]);
+  iframe.remove();
+  await callback.cancelled;
+  const entry = await recorder.only();
+  assert_equals(entry.status, 'cancelled');
+  assert_called_by_page(entry, HTTPS_NOTSAMESITE_ORIGIN);
+}, 'The caller of a call from a cross-site frame that is gone');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const iframe = await addFrame(t, HTTPS_NOTSAMESITE_ORIGIN);
+  const name = await registerTool(t, () => {}, {
+    structured: true,
+    exposedToOrigins: [HTTPS_NOTSAMESITE_ORIGIN],
+  });
+  await promise_rejects_dom(t, 'DataCloneError', sendCommand(iframe, 'call', {
+    name,
+    parentOrigin: self.origin,
+    withHandle: true,
+  }));
+  const entry = await recorder.only();
+  assert_equals(entry.status, 'invalid-input');
+  assert_called_by_page(entry, HTTPS_NOTSAMESITE_ORIGIN);
+}, 'The caller of a call from a cross-site frame, with input that the tool ' +
+   'cannot receive');
+</script>

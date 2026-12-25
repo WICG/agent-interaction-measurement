@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: the performance timeline</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-timeline">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+// Resolves with what the next callback of an observer gets.
+function nextRecords(t, options) {
+  return new Promise(resolve => {
+    const observer = new PerformanceObserver((list, _, {droppedEntriesCount}) =>
+        resolve({list, droppedEntriesCount}));
+    observer.observe(options);
+    t.add_cleanup(() => observer.disconnect());
+  });
+}
+
+tool_call_test(async t => {
+  const tool = await addTool(t, () => {});
+  await tool.execute();
+  // Its own recorder waits until the entry of the first call is there.
+  await new EntryRecorder(t).all();
+  const {list, droppedEntriesCount} =
+      await nextRecords(t, {type: 'tool-call', buffered: true});
+  assert_equals(list.getEntriesByName(tool.name).length, 1);
+  assert_equals(list.getEntriesByName(tool.name, 'tool-call').length, 1);
+  assert_equals(list.getEntriesByName(tool.name, 'mark').length, 0);
+  assert_equals(droppedEntriesCount, 0);
+}, 'An observer with the buffered flag gets the entry of an earlier call');
+
+tool_call_test(async t => {
+  const tool = await addTool(t, () => {});
+  await tool.execute();
+  await new EntryRecorder(t).all();
+  const records = nextRecords(t, {type: 'tool-call'});
+  const next = await addTool(t, () => {});
+  await next.execute();
+  const {list} = await records;
+  assert_array_equals(list.getEntries().map(entry => entry.name), [next.name]);
+}, 'An observer without the buffered flag only gets the entries of later calls');
+
+tool_call_test(async t => {
+  const names = [];
+  const seen = Promise.withResolvers();
+  const observer = new PerformanceObserver(list => {
+    names.push(...list.getEntries().map(entry => entry.name));
+    if (names.length >= 2) {
+      seen.resolve();
+    }
+  });
+  observer.observe({entryTypes: ['mark', 'tool-call']});
+  t.add_cleanup(() => observer.disconnect());
+  const tool = await addTool(t, () => { performance.mark('in-callback'); });
+  await tool.execute();
+  await seen.promise;
+  assert_array_equals(names.sort(), ['in-callback', tool.name].sort());
+}, 'entryTypes can have "tool-call" with other types');
+
+tool_call_test(async t => {
+  const tool = await addTool(t, () => {});
+  await tool.execute();
+  await new EntryRecorder(t).all();
+  assert_array_equals(performance.getEntriesByType('tool-call'), []);
+  assert_array_equals(performance.getEntriesByName(tool.name), []);
+  assert_false(performance.getEntries().some(
+      entry => entry.entryType === 'tool-call'));
+}, 'getEntries() doesn\'t have the entries');
+</script>

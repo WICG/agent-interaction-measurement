@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: which documents see a call</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-cross-origin">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/get-host-info.sub.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+const {HTTPS_NOTSAMESITE_ORIGIN} = get_host_info();
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const iframe = await addFrame(t);
+  const frameRecorder = new EntryRecorder(t, iframe.contentWindow);
+  const tool = await addTool(t, () => {}, {win: iframe.contentWindow});
+  await tool.execute();
+  const entry = await frameRecorder.only();
+  assert_equals(entry.name, tool.name);
+  assert_true(entry instanceof iframe.contentWindow.PerformanceToolCallTiming,
+              'the entry is from the realm of the tool\'s document');
+  assert_array_equals(await recorder.all(), [], 'entries of the caller');
+}, 'A call to a tool in a same-origin frame gets its entry in the frame');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const iframe = await addFrame(t, HTTPS_NOTSAMESITE_ORIGIN);
+  const name = 'tool-in-frame';
+  await sendCommand(
+      iframe, 'register', {name, exposedToOrigins: [self.origin]});
+  const tool = await findTool(t, name, {
+    win: iframe.contentWindow,
+    fromOrigins: [HTTPS_NOTSAMESITE_ORIGIN],
+  });
+  await tool.execute();
+  const entries = await sendCommand(iframe, 'entries');
+  assert_equals(entries.length, 1, 'number of entries of the frame');
+  assert_equals(entries[0].name, name);
+  assert_equals(entries[0].status, 'success');
+  assert_array_equals(await recorder.all(), [], 'entries of the caller');
+}, 'A call to a tool in a cross-site frame gets its entry in the frame');
+
+for (const [site, origin] of [['same-origin', self.origin],
+                              ['cross-site', HTTPS_NOTSAMESITE_ORIGIN]]) {
+  tool_call_test(async t => {
+    const recorder = new EntryRecorder(t);
+    const iframe = await addFrame(t, origin);
+    const name = await registerTool(t, () => {}, {exposedToOrigins: [origin]});
+    await sendCommand(iframe, 'call', {name, parentOrigin: self.origin});
+    assert_equals((await recorder.only()).name, name);
+    assert_array_equals(await sendCommand(iframe, 'entries'), [],
+                        'entries of the caller');
+  }, `A ${site} frame that calls a tool gets no entry for the call`);
+}
+</script>

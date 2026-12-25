@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: the times of a call</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-clock">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const tool = await addTool(t, () => {});
+  const call = tool.execute();
+  const free = blockMainThread(50);
+  await call;
+  const entry = await recorder.only();
+  assert_not_after(free, entry.startTime, 'the start of the entry');
+}, 'startTime comes after the wait for a busy main thread');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  let endOfWork;
+  const works = await addTool(t, () => {
+    endOfWork = blockMainThread(50);
+  });
+  await works.execute();
+  let entry = await recorder.only();
+  assert_not_after(entry.startTime + 50, endOf(entry), 'the duration');
+  assert_not_after(endOfWork, endOf(entry), 'the end of the entry');
+
+  // The browser only hears that the promise settled after the task's script.
+  const worksOn = await addTool(t, () => new Promise(resolve => {
+    t.step_timeout(() => {
+      resolve();
+      endOfWork = blockMainThread(50);
+    }, 0);
+  }));
+  await worksOn.execute();
+  entry = await recorder.only();
+  assert_not_after(endOfWork, endOf(entry),
+                   'the end of the entry when the promise settles first');
+}, 'duration covers work that the callback does before it returns, and in ' +
+   'the task that settles its promise');
+
+const slowResults = {
+  'toJSON() of the result, for a tool with natural language properties': {
+    makeCallback: onRead => () => ({
+      toJSON() {
+        onRead();
+        return 'result';
+      },
+    }),
+  },
+  'a getter of the result, for a tool without natural language properties': {
+    makeCallback: onRead => () => ({
+      get value() {
+        onRead();
+        return 'result';
+      },
+    }),
+    structured: true,
+  },
+  'a getter of the error that the callback throws': {
+    makeCallback: onRead => () => {
+      throw {
+        get message() {
+          onRead();
+          return 'reason';
+        },
+      };
+    },
+  },
+};
+
+for (const [description, {makeCallback, structured}] of
+     Object.entries(slowResults)) {
+  tool_call_test(async t => {
+    const recorder = new EntryRecorder(t);
+    let firstRead;
+    const tool = await addTool(t, makeCallback(() => {
+      firstRead ??= performance.now();
+      blockMainThread(30);
+    }), {structured});
+    await tool.execute().catch(() => {});
+    const entry = await recorder.only();
+    assert_not_equals(firstRead, undefined, 'the script ran');
+    assert_not_after(endOf(entry), firstRead, 'the end of the entry');
+  }, `duration doesn't include ${description}`);
+}
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const tool = await addTool(t, () => {});
+  for (let i = 0; i < 20; ++i) {
+    await tool.execute();
+  }
+  const entries = await recorder.all();
+  assert_equals(entries.length, 20);
+  // The clock has steps of at least 100 microseconds here, because this
+  // document isn't cross-origin isolated.
+  assert_false(self.crossOriginIsolated);
+  const times = entries.flatMap(entry => [entry.startTime, endOf(entry)])
+                       .sort((a, b) => a - b);
+  for (let i = 1; i < times.length; ++i) {
+    const step = times[i] - times[i - 1];
+    assert_true(step < 0.001 || step > 0.099,
+                `${times[i - 1]} and ${times[i]} are too close`);
+  }
+}, 'Times have the resolution of performance.now()');
+
+tool_call_test(async t => {
+  // The frame starts its clock later than this document does.
+  await new Promise(resolve => t.step_timeout(resolve, 100));
+  const iframe = await addFrame(t);
+  const win = iframe.contentWindow;
+  const recorder = new EntryRecorder(t, win);
+  let started, settled;
+  const tool = await addTool(t, async () => {
+    started = win.performance.now();
+    await new Promise(resolve => t.step_timeout(resolve, 10));
+    settled = win.performance.now();
+  }, {win});
+  await tool.execute();
+  const entry = await recorder.only();
+  assert_not_after(entry.startTime, started, 'the start of the entry');
+  assert_not_after(settled, endOf(entry), 'the end of the entry');
+  assert_not_after(endOf(entry), win.performance.now(), 'the current time');
+}, 'Times are relative to the time origin of the tool\'s document');
+</script>

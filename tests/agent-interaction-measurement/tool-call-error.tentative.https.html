@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: calls that fail</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-status">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+const kSecret = 'a detail of the failure';
+
+const failingCallbacks = {
+  'throws': () => { throw new Error(kSecret); },
+  'returns a promise that is rejected': async () => {
+    throw new Error(kSecret);
+  },
+  'returns a promise that is rejected without a reason':
+      () => Promise.reject(),
+};
+
+for (const structured of [false, true]) {
+  const kind = structured ? 'without' : 'with';
+  for (const [description, execute] of Object.entries(failingCallbacks)) {
+    tool_call_test(async t => {
+      const recorder = new EntryRecorder(t);
+      const tool = await addTool(t, execute, {structured});
+      let failed = false;
+      await tool.execute().catch(() => failed = true);
+      assert_true(failed, 'the caller sees the failure');
+      const entry = await recorder.only();
+      assert_equals(entry.name, tool.name);
+      assert_equals(entry.status, 'error');
+      assert_false(JSON.stringify(entry).includes(kSecret),
+                   'the entry has no details');
+    }, `A callback that ${description} gives an error, for a tool ${kind} ` +
+       `natural language properties`);
+  }
+}
+
+const circular = {};
+circular.self = circular;
+
+for (const {description, value, structured, status} of [
+  {description: 'a function', value: () => {}, structured: false,
+   status: 'error'},
+  {description: 'a BigInt', value: 1n, structured: false, status: 'error'},
+  {description: 'an object that refers to itself', value: circular,
+   structured: false, status: 'error'},
+  {description: 'a function', value: () => {}, structured: true,
+   status: 'error'},
+  // A structured clone can hold these two.
+  {description: 'a BigInt', value: 1n, structured: true, status: 'success'},
+  {description: 'an object that refers to itself', value: circular,
+   structured: true, status: 'success'},
+]) {
+  tool_call_test(async t => {
+    const recorder = new EntryRecorder(t);
+    const tool = await addTool(t, () => value, {structured});
+    let failed = false;
+    await tool.execute().catch(() => failed = true);
+    assert_equals(failed, status === 'error', 'the caller sees a failure');
+    const entry = await recorder.only();
+    assert_equals(entry.name, tool.name);
+    assert_equals(entry.status, status);
+  }, `A callback that returns ${description} gives "${status}", for a tool ` +
+     `${structured ? 'without' : 'with'} natural language properties`);
+}
+</script>

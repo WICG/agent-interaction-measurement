@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>A frame that calls its parent's tools and has tools of its own</title>
+<script src="tool-call-helpers.js"></script>
+<script>
+'use strict';
+
+// Stands in for a test. What it would clean up goes away with this frame.
+const frame = {add_cleanup() {}};
+
+const recorder =
+    PerformanceObserver.supportedEntryTypes.includes('tool-call') ?
+    new EntryRecorder(frame) : null;
+let controller;
+
+const commands = {
+  // Calls the parent's tool called `name`, and resolves with the result.
+  async call({name, parentOrigin, withHandle}) {
+    controller = new AbortController();
+    const tool = await findTool(
+        frame, name, {win: parent, fromOrigins: [parentOrigin]});
+    const input = {};
+    if (withHandle) {
+      // A directory handle can be sent, but only its own origin can receive it.
+      input.directory = await navigator.storage.getDirectory();
+    }
+    return tool.execute(input, {signal: controller.signal});
+  },
+
+  // Aborts the last call.
+  abort() {
+    controller.abort();
+  },
+
+  // Registers a tool that returns nothing, exposed to `exposedToOrigins`.
+  async register({name, exposedToOrigins}) {
+    await registerTool(frame, () => {}, {name, exposedToOrigins});
+  },
+
+  // Resolves with the entries in this frame's own timeline.
+  async entries() {
+    return (await recorder.all()).map(entry => entry.toJSON());
+  },
+};
+
+onmessage = async ({data, ports: [port]}) => {
+  try {
+    port.postMessage({result: await commands[data.action](data)});
+  } catch (error) {
+    port.postMessage({error: {name: error.name, message: error.message}});
+  }
+};
+</script>

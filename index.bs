@@ -1,0 +1,821 @@
+<pre class='metadata'>
+Title: Agent Interaction Measurement
+Shortname: agent-interaction-measurement
+Level: None
+Status: CG-DRAFT
+Group: WICG
+Repository: WICG/agent-interaction-measurement
+URL: https://wicg.github.io/agent-interaction-measurement/
+No Editor: yes
+!Editor: To be decided
+!Explainer: <a href="https://github.com/WICG/agent-interaction-measurement/blob/main/README.md">README.md</a>
+Test Suite: https://github.com/WICG/agent-interaction-measurement/tree/main/tests
+Abstract: This document defines performance entries that tell a page how agents use it. The first is <code>"tool-call"</code>. It describes one call to a WebMCP tool, by an agent or by a page, for the document that registered the tool.
+Status Text: This is a first draft for discussion. The group hasn't agreed on any part of it, and it hasn't had a privacy review.
+Markup Shorthands: markdown yes, css no
+Complain About: accidental-2119 yes, missing-example-ids yes
+Assume Explicit For: yes
+Default Biblio Status: current
+Default Highlight: js
+Boilerplate: omit conformance
+Indent: 2
+Die On: warning
+</pre>
+
+<pre class="anchors">
+spec: WEBMCP; urlPrefix: https://webmachinelearning.github.io/webmcp/
+  type: dfn
+    text: browser agent; url: browser-agent
+    text: tool execute steps; url: tool-execute-steps
+    text: invoke the execute callback; url: invoke-the-execute-callback
+    text: cancel a pending tool execution; url: cancel-a-pending-tool-execution
+    text: local pending tool execution; url: local-pending-tool-execution
+    text: tool definition; url: tool-definition
+    text: tool is exposed to an origin; url: tool-is-exposed-to-an-origin
+    text: WebMCP parallel queue; url: webmcp-parallel-queue
+    for: tool definition
+      text: execute steps; url: tool-definition-execute-steps
+    for: tool execution error
+      text: tool not found; url: tool-execution-error-tool-not-found
+      text: undeserializable input; url: tool-execution-error-undeserializable-input
+      text: unserializable result; url: tool-execution-error-unserializable-result
+spec: TIMING-ENTRYTYPES-REGISTRY; urlPrefix: https://w3c.github.io/timing-entrytypes-registry/
+  type: dfn
+    text: performance entry type registry; url: registry
+</pre>
+
+<pre class="link-defaults">
+spec:html; type:dfn; for:/; text:origin
+spec:html; type:dfn; for:/; text:relevant global object
+spec:html; type:dfn; for:/; text:relevant realm
+spec:infra; type:dfn; for:/; text:string
+spec:infra; type:dfn; for:/; text:struct
+</pre>
+
+<style>
+table { border-collapse: collapse; border-style: hidden hidden none hidden; margin: 1.25em 0; }
+table thead, table tbody { border-bottom: solid; }
+table td, table th { border-left: solid; border-right: solid; border-bottom: solid thin; vertical-align: top; padding: 0.2em 0.4em; text-align: left; }
+
+[data-algorithm]:not(.heading) {
+  padding: .5em;
+  border: thin solid #ddd; border-radius: .5em;
+  margin: .5em calc(-0.5em - 1px);
+}
+[data-algorithm]:not(.heading) > :first-child { margin-top: 0; }
+[data-algorithm]:not(.heading) > :last-child { margin-bottom: 0; }
+</style>
+
+<h2 id="introduction">Introduction</h2>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+[[WEBMCP]] lets a page register tools for agents and other pages to call. The owner of that page wants
+to know which tools get called, how long the calls take and how often they fail.
+
+Code that registers a tool can time its own callback. It can't tell who made the call. Nothing tells
+it when a call fails before the callback runs, or when the callback's result can't be sent back.
+
+Other scripts on the page, such as a real user monitoring library, see much less. A long animation
+frame ([[LONG-ANIMATION-FRAMES]]) shows them a callback that keeps the page busy, without the tool's
+name, the caller or the result. Until December 2026 [[WEBMCP]] also had
+[two events](https://github.com/webmachinelearning/webmcp/pull/438) that announced a call and its
+cancellation, and Chrome's origin trial still fires them. To see more, such a library would have to
+replace {{ToolManager/registerTool()}} before any tool is registered.
+
+This document adds performance entries for this. It starts with `"tool-call"`, which describes one
+call to one tool. The [explainer](https://github.com/WICG/agent-interaction-measurement/blob/main/README.md)
+also proposes `"agent-interaction"` and `"agent-outcome"`. [[#other-entries]] lists what has to be
+settled before they can be specified.
+
+<div class="example" id="example-observe-tool-calls">
+  This script reports the tool calls in its document, including the ones that were buffered before it
+  loaded. It doesn't need to know which tools the page registered.
+
+  <xmp highlight="js">
+  const observer = new PerformanceObserver(list => {
+    for (const call of list.getEntries()) {
+      // queueForReporting() is the page's own function.
+      queueForReporting({
+        tool: call.name,
+        durationMs: call.duration,
+        status: call.status,  // "success", "error", "invalid-input" or "cancelled"
+        caller: call.caller,  // "browser-agent", "extension", "page" or "unknown"
+      });
+    }
+  });
+
+  if (PerformanceObserver.supportedEntryTypes.includes("tool-call")) {
+    observer.observe({type: "tool-call", buffered: true});
+  }
+  </xmp>
+</div>
+
+</div>
+
+<h2 id="tool-call">The `"tool-call"` entry</h2>
+
+<h3 id="tool-call-concepts">Concepts</h3>
+
+A <dfn export>tool caller</dfn> is a [=struct=] that says who called a tool, as established by the
+user agent. It has the following [=struct/items=]:
+
+<dl dfn-for="tool caller">
+  : <dfn export>type</dfn>
+  :: a {{ToolCallerType}}.
+
+  : <dfn export>origin</dfn>
+  :: an [=origin=] or null. It is null unless the [=tool caller/type=] is
+     {{ToolCallerType/"page"}}.
+</dl>
+
+A <dfn export>tool call record</dfn> is a [=struct=] that holds what is known about a call while its
+callback runs. It has the following [=struct/items=]:
+
+<dl dfn-for="tool call record">
+  : <dfn>tool name</dfn>
+  :: a [=string=].
+
+  : <dfn>caller</dfn>
+  :: a [=tool caller=].
+
+  : <dfn export>start time</dfn>
+  :: a {{DOMHighResTimeStamp}}.
+</dl>
+
+<h3 id="tool-call-interface">The {{PerformanceToolCallTiming}} interface</h3>
+
+<pre class="idl">
+enum ToolCallStatus {
+  "success",
+  "error",
+  "invalid-input",
+  "cancelled"
+};
+
+enum ToolCallerType {
+  "browser-agent",
+  "extension",
+  "page",
+  "unknown"
+};
+
+[Exposed=Window, SecureContext]
+interface PerformanceToolCallTiming : PerformanceEntry {
+  readonly attribute ToolCallStatus status;
+  readonly attribute ToolCallerType caller;
+  readonly attribute USVString? callerOrigin;
+  [Default] object toJSON();
+};
+</pre>
+
+This interface extends the following attributes of {{PerformanceEntry}}:
+
+<dl>
+  : {{PerformanceEntry/name}}
+  :: The name the tool was registered with.
+
+  : {{PerformanceEntry/entryType}}
+  :: `"tool-call"`.
+
+  : {{PerformanceEntry/startTime}}
+  :: The time just before the tool's {{ToolManagerTool/execute}} callback was invoked. For
+     {{ToolCallStatus/"invalid-input"}} the callback never runs, and this is the time when the call
+     failed.
+
+  : {{PerformanceEntry/duration}}
+  :: The time from {{PerformanceEntry/startTime}} until the callback's promise settled or a
+     cancellation reached the tool's document, whichever came first. It is 0 for
+     {{ToolCallStatus/"invalid-input"}}.
+</dl>
+
+Note: If the callback waits for something, such as a network response or an answer from the user, that
+wait is part of the {{PerformanceEntry/duration}}.
+
+Each {{PerformanceToolCallTiming}} object has an associated
+<dfn for="PerformanceToolCallTiming">status</dfn> (a {{ToolCallStatus}}),
+<dfn for="PerformanceToolCallTiming">caller</dfn> (a {{ToolCallerType}}) and
+<dfn for="PerformanceToolCallTiming">caller origin</dfn> (a [=string=] or null).
+
+The <dfn attribute for="PerformanceToolCallTiming">status</dfn> getter steps are to return [=this=]'s
+[=PerformanceToolCallTiming/status=].
+
+The <dfn attribute for="PerformanceToolCallTiming">caller</dfn> getter steps are to return [=this=]'s
+[=PerformanceToolCallTiming/caller=].
+
+The <dfn attribute for="PerformanceToolCallTiming">callerOrigin</dfn> getter steps are to return
+[=this=]'s [=PerformanceToolCallTiming/caller origin=].
+
+The <dfn method for="PerformanceToolCallTiming">toJSON()</dfn> method runs [[WEBIDL]]'s [=default
+toJSON steps=].
+
+<h4 id="tool-call-status">Status</h4>
+
+The {{ToolCallStatus}} values are:
+
+<dl dfn-for="ToolCallStatus" dfn-type="enum-value">
+  : <dfn>"success"</dfn>
+  :: The callback's promise was fulfilled, and its result could be serialized for the caller. This
+     doesn't say whether the result was useful.
+
+  : <dfn>"error"</dfn>
+  :: The callback threw, its promise was rejected, or its result couldn't be serialized for the
+     caller ([=tool execution error/unserializable result=]). The entry doesn't say which, and doesn't
+     carry the exception.
+
+  : <dfn>"invalid-input"</dfn>
+  :: The call reached the tool's document, but its input couldn't be handed to the callback. The
+     callback never ran.
+
+  : <dfn>"cancelled"</dfn>
+  :: The caller aborted the call, or the caller's document went away, and that reached the tool's
+     document before the callback's promise settled. The callback can still be running.
+</dl>
+
+Note: A caller can fail to deserialize a result that was serialized without a problem. This happens
+when the result contains a {{FileSystemHandle}} and the caller has another origin, for example. The
+tool's document isn't told about that failure, so the entry stays {{ToolCallStatus/"success"}}.
+
+Note: When a page makes the call, only one kind of input reaches the tool's document and fails there
+today, which is [=tool execution error/undeserializable input=]. It only happens to a tool without
+{{ToolManagerTool/naturalLanguageProperties}}. [[WEBMCP]] has no steps yet for the calls of a
+[=browser agent=]. An agent can send arguments that aren't a JSON object. Chromium rejects those in the
+tool's document before the callback runs, and that would be {{ToolCallStatus/"invalid-input"}} too.
+
+Issue: The explainer says `success` means that the callback fulfilled. A callback can fulfil with a
+value that can't be serialized, such as a function. The caller then gets an "{{OperationError}}"
+{{DOMException}} and no result, and nothing tells the tool's own code. This draft reports
+{{ToolCallStatus/"error"}}, so that the site owner can see the problem. Should it be
+{{ToolCallStatus/"success"}} instead?
+
+Issue: A callback can also fulfil with a value that describes a failure. In [a test on five public
+pages](https://adityareddy.dev/agent-interaction-timing/tool-call/), 12 calls asked for something that
+the tool couldn't do, such as showing a product that doesn't exist. In 11 of them the callback
+fulfilled with a message about the problem, and in one it was rejected. As in the explainer, those 11
+are {{ToolCallStatus/"success"}} here, so a site owner who counts errors would miss them. Would a name
+such as `"completed"` be clearer?
+
+Note: In the explainer, `invalid-input` means that the input failed validation. [[WEBMCP]] doesn't
+validate input yet, so here the value only covers input that can't be read. The WebML Community Group
+[resolved](https://www.w3.org/2026/03/05-webmachinelearning-minutes.html#f5bd) that the browser will
+validate input and output against the tool's schemas
+([webmcp#92](https://github.com/webmachinelearning/webmcp/issues/92)). If those steps run in the tool's
+document, input that doesn't match would be {{ToolCallStatus/"invalid-input"}} and output that doesn't
+match would be {{ToolCallStatus/"error"}}. Input that is rejected earlier wouldn't get an entry.
+
+Issue: Should {{ToolCallStatus/"invalid-input"}} stay in the entry? In the test above, 7 of the 12 inputs
+didn't match the tool's own schema, and a site owner would want to know that. [A comment in
+webmcp#186](https://github.com/webmachinelearning/webmcp/issues/186#issuecomment-6413798793) suggests
+moving invalid input to delayed reports, because a site could register odd tools and tell agents apart
+by how they handle them.
+
+<h4 id="tool-call-caller">Caller</h4>
+
+The {{ToolCallerType}} values are:
+
+<dl dfn-for="ToolCallerType" dfn-type="enum-value">
+  : <dfn>"browser-agent"</dfn>
+  :: The user agent's [=browser agent=] made the call. This doesn't include an agent that an extension
+     provides.
+
+  : <dfn>"extension"</dfn>
+  :: A browser extension, or an agent that it provides, made the call through an API that the user agent
+     has for extensions.
+
+  : <dfn>"page"</dfn>
+  :: A {{Document}} made the call with {{Tool/execute()}}. This includes an agent that runs as script
+     in a web page, and a page of an extension if the tool's owner exposed the tool to its origin. It
+     also includes an agent that drives the browser through WebDriver, because WebDriver can only call a
+     tool by running script in the page.
+
+  : <dfn>"unknown"</dfn>
+  :: The user agent doesn't know who made the call or chooses not to say, or none of the other values
+     fits. One example is a call that developer tools make without running script in the page.
+</dl>
+
+A user agent must use {{ToolCallerType/"unknown"}} unless it knows from its own information who made
+the call. What the caller says about itself doesn't count.
+
+Issue: Which use case needs {{ToolCallerType/"browser-agent"}} and {{ToolCallerType/"extension"}}
+apart? The explainer asks whether calls come from an agent or from page script. One value for both would
+answer that, and tell the site less about the user. [[WEBMCP]]'s own definition of a [=browser agent=]
+already includes one that an extension provides.
+
+Issue: What about an extension's content script, which shares the page's {{Document}}? When it calls a
+tool, the steps in [[#webmcp-pass-caller]] only see the {{Document}}, so the call is
+{{ToolCallerType/"page"}}. A browser that runs content scripts in an isolated world can tell them apart.
+When it registers a tool, calls to that tool are in the page's timeline, although the page didn't choose
+the tool's name. Should either be different?
+
+Issue: Two kinds of agent are {{ToolCallerType/"page"}} here and look like any other script in the page.
+One uses the page's own [Prompt API](https://webmachinelearning.github.io/prompt-api/) session, which is
+the explainer's fourth open question. The other drives the browser through WebDriver. Does either need
+its own value?
+
+<h3 id="tool-call-processing">Processing model</h3>
+
+<div algorithm>
+To <dfn export>start a tool call</dfn> given a {{Document}} |document|, a [=string=] |toolName| and a
+[=tool caller=] |caller|:
+
+1. The user agent may set |caller| to a new [=tool caller=] whose [=tool caller/type=] is
+   {{ToolCallerType/"unknown"}} and whose [=tool caller/origin=] is null.
+
+1. Return a new [=tool call record=] with the following [=struct/items=]:
+
+   : [=tool call record/tool name=]
+   :: |toolName|
+
+   : [=tool call record/caller=]
+   :: |caller|
+
+   : [=tool call record/start time=]
+   :: the [=current high resolution time=] given |document|'s [=relevant global object=]
+
+</div>
+
+<div algorithm>
+To <dfn export>report a tool call</dfn> given a {{Document}} |document|, a [=tool call record=]
+|record|, a {{ToolCallStatus}} |status| and a {{DOMHighResTimeStamp}} |endTime|:
+
+1. If |document| is not [=Document/fully active=], then return.
+
+1. Let |entry| be a [=new=] {{PerformanceToolCallTiming}} object in |document|'s [=relevant realm=].
+
+1. [=Initialize a PerformanceEntry=] with |entry|, |record|'s [=tool call record/start time=],
+   `"tool-call"`, |record|'s [=tool call record/tool name=] and |endTime|.
+
+1. Set |entry|'s [=PerformanceToolCallTiming/status=] to |status|.
+
+1. Set |entry|'s [=PerformanceToolCallTiming/caller=] to |record|'s [=tool call record/caller=]'s
+   [=tool caller/type=].
+
+1. Let |origin| be |record|'s [=tool call record/caller=]'s [=tool caller/origin=].
+
+1. Set |entry|'s [=PerformanceToolCallTiming/caller origin=] to null if |origin| is null, and to the
+   [=serialization of an origin|serialization=] of |origin| otherwise.
+
+1. [=Queue a PerformanceEntry|Queue=] |entry|.
+
+</div>
+
+Note: {{PerformanceEntry/navigationId}} is set when the entry is created, which is when the call ends. If
+the document's navigation id changes while the call runs, for example because the user clicked something
+that led to a soft navigation, the entry has the new id.
+
+<h3 id="webmcp-hooks">Changes to WebMCP</h3>
+
+These are the steps that [[WEBMCP]] would run. Once the WebML Community Group, which owns that
+specification, agrees on them, they belong there, as calls to [=start a tool call=] and [=report a tool
+call=].
+
+<h4 id="webmcp-pass-caller">Passing the caller</h4>
+
+The [=tool execute steps=], a [=tool definition=]'s [=tool definition/execute steps=] and
+[=invoke the execute callback=] each take an additional [=tool caller=]. The first passes it to the
+second, and the second passes it to the third.
+
+In {{Tool/execute()}}, the steps on the [=WebMCP parallel queue=] already read the calling document's
+[=Document/origin=]. Where they queue the task that runs the [=tool execute steps=], they also pass a
+new [=tool caller=] whose [=tool caller/type=] is {{ToolCallerType/"page"}} and whose [=tool
+caller/origin=] is that origin.
+
+<h4 id="webmcp-record">Recording the call</h4>
+
+A [=local pending tool execution=] has an additional [=struct/item=]:
+
+<dl dfn-for="local pending tool execution">
+  : <dfn>tool call record</dfn>
+  :: a [=tool call record=] or null, initially null. It is set before the callback runs, in the task
+     that adds the call to the local pending tool executions map.
+</dl>
+
+<div algorithm="invoke the execute callback hooks">
+[=Invoke the execute callback=] changes as follows, where |tool|, |targetDocument|, |localExecution|
+and |toolPromise| are its own variables, |caller| is the new argument and |name| is |tool|'s
+{{ToolManagerTool/name}}:
+
+1. If the input can't be deserialized, then directly before the step that reports [=tool execution
+   error/undeserializable input=] to the caller:
+
+   1. Let |record| be the result of [=start a tool call|starting a tool call=] given |targetDocument|,
+      |name| and |caller|.
+
+   1. [=Report a tool call=] given |targetDocument|, |record|, {{ToolCallStatus/"invalid-input"}} and
+      |record|'s [=tool call record/start time=].
+
+1. Directly before the step that invokes |tool|'s {{ToolManagerTool/execute}}, set |localExecution|'s
+   [=local pending tool execution/tool call record=] to the result of [=start a tool call|starting a
+   tool call=] given |targetDocument|, |name| and |caller|.
+
+1. When |toolPromise| is fulfilled or rejected, first let |endTime| be the [=current high resolution
+   time=] given |targetDocument|'s [=relevant global object=].
+
+1. In both cases, directly after the step that aborts if |targetDocument| is not [=Document/fully
+   active=], [=report a tool call=] given |targetDocument|, |localExecution|'s [=local pending tool
+   execution/tool call record=], |status| and |endTime|, where |status| is:
+
+   : If |toolPromise| was rejected, or its result couldn't be serialized
+   :: {{ToolCallStatus/"error"}}
+
+   : Otherwise
+   :: {{ToolCallStatus/"success"}}
+
+</div>
+
+<div algorithm="cancel a pending tool execution hooks">
+[=Cancel a pending tool execution=] changes as follows, where |targetDocument| and |localExecution| are
+its own variables. In the task that it queues, directly after the step that removes the call from the
+local pending tool executions map and before the step that signals abort:
+
+1. [=Report a tool call=] given |targetDocument|, |localExecution|'s [=local pending tool
+   execution/tool call record=], {{ToolCallStatus/"cancelled"}} and the [=current high resolution
+   time=] given |targetDocument|'s [=relevant global object=].
+
+</div>
+
+Note: The {{PerformanceEntry/duration}} doesn't include the time it takes to serialize the result, to
+describe a rejection in the console or to run the callback's abort listeners. The end is read in a
+microtask, so it does include script that the same task still runs after it settles the promise.
+
+Note: [[WEBMCP]] removes a call from the local pending tool executions map in exactly three places:
+when the promise is fulfilled, when it is rejected and when the call is cancelled. Each of them stops
+if the call is already gone, so a call never gets more than one entry. A callback that settles after
+its call was cancelled adds nothing.
+
+Note: A cancellation takes time to reach the tool's document, and the callback can settle first. The
+entry then has {{ToolCallStatus/"success"}} or {{ToolCallStatus/"error"}}, although the caller saw its
+call cancelled. A cancellation never overtakes the call itself. If the caller aborts after it made the
+call and before the callback starts, the callback still runs, and the entry starts there. An agent can
+also stop waiting and not tell the tool's document, which is what Chrome's own agent does when a call
+takes too long. The entry then describes how the callback ended, not what the agent saw.
+
+<h4 id="webmcp-missing-steps">Steps that WebMCP doesn't have yet</h4>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+- **Browser agents.** [[WEBMCP]] only defines how a {{Document}} calls a tool, so
+  {{ToolCallerType/"page"}} is the only value with a definition behind it today. The steps that a
+  [=browser agent=] uses to call a tool would pass a [=tool caller=] whose [=tool caller/origin=] is
+  null. Its [=tool caller/type=] would be {{ToolCallerType/"browser-agent"}}, or
+  {{ToolCallerType/"extension"}} if an extension provides the agent. Tests also need a way to make such
+  a call, for example through WebDriver BiDi.
+
+- **The back/forward cache.** When the tool's document goes into the back/forward cache, [[WEBMCP]]
+  forgets its calls, but the tool's document keeps its own record of them. After the page comes back, a
+  callback that was running can still settle, a call that was still queued can start, and a cancellation
+  that was still queued can arrive. Each would give an entry for a call that is already over. [[WEBMCP]]
+  would need to drop all three when the document is unloaded.
+
+- **Continuations.** The [continuations
+  proposal](https://github.com/webmachinelearning/webmcp/blob/main/continuations-explainer.md) lets a
+  call go on in a second callback, which can be in the next document. This draft doesn't say whether
+  that is one entry or two.
+
+</div>
+
+<h3 id="calls-without-an-entry">Calls that don't get an entry</h3>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+A call doesn't get an entry if:
+
+- it never reaches the tool's document. For example, the caller's input can't be serialized, the [=tool
+  is exposed to an origin|tool isn't exposed to the caller's origin=], or an agent or its user stops the
+  call before it's made. The tool's document doesn't learn about those attempts, so a site can't use them
+  to find out how an agent decides.
+
+- the tool was unregistered before the call arrived ([=tool execution error/tool not found=]). The [=tool
+  definition=] is gone by then, and nothing in the document knows the tool's name. A tool that is
+  unregistered while a call is running still gets the entry for that call.
+
+- the callback's promise never settles and nothing cancels the call.
+
+- the tool's document goes away while the call is running, and doesn't come back from the back/forward
+  cache.
+
+Issue: A site owner would want to know about calls that never finish, and about calls that end because
+the page went away. A tool that submits a form or opens a new page before it returns ends that way. The
+[proposed Agentic Web Working Group charter](https://www.w3.org/2026/12/proposed-agenticweb-wg.html)
+lists prevented and incomplete execution as part of this work. Is a report through the [[REPORTING]] API
+the right place for these calls, or is it enough to document that they are missing?
+
+Issue: A tool without {{ToolManagerTool/naturalLanguageProperties}} is meant for other pages, and no
+[=browser agent=] can call it. This draft gives those calls an entry too. A site that uses such tools as
+calls between its own frames could fill the buffer with them. Do they belong here?
+
+</div>
+
+<h3 id="tool-call-timeline">Performance Timeline integration</h3>
+
+A user agent that implements this document must include `"tool-call"` in
+{{PerformanceObserver/supportedEntryTypes}} for {{Window}} contexts that are [=secure contexts=], and
+must not include it for any other global object. This lets developers detect support.
+
+This document proposes the following row for the [=performance entry type registry=]:
+
+<table>
+  <thead>
+    <tr>
+      <th>`entryType` Identifier
+      <th>Interface Type(s)
+      <th>availableFromTimeline
+      <th>maxBufferSize
+      <th>should add entry
+      <th>Public Specification(s)
+      <th>Requestor Contact
+  <tbody>
+    <tr>
+      <td>`"tool-call"`
+      <td>{{PerformanceToolCallTiming}}
+      <td>False
+      <td>150
+      <td>Return true
+      <td>This document
+      <td>[WICG](https://wicg.io)
+</table>
+
+Note: The row has to be in the [[TIMING-ENTRYTYPES-REGISTRY]] before this entry ships, because
+[=initialize a PerformanceEntry=] asserts that it is. The values match the rows for `"element"` and
+`"layout-shift"`.
+
+Note: The entries aren't available from {{Performance/getEntries()}}, only from a
+{{PerformanceObserver}}. The first 150 are buffered for an observer that starts later with
+{{PerformanceObserverInit/buffered}}. Its first callback learns from
+{{PerformanceObserverCallbackOptions/droppedEntriesCount}} how many didn't fit.
+
+<h3 id="tool-call-clock">Clock resolution</h3>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+Both ends of a call are read from the [=current high resolution time=] of the tool's document. They
+are relative to that document's {{Performance/timeOrigin}} and [=coarsen time|coarsened=] the way
+{{Performance/now()}} is in that document. The callback can already read the same clock when it starts
+and when it settles, so an entry is never more precise than what the tool's own code can measure.
+
+Neither time comes from the caller's document or the caller's clock.
+
+Issue: The entry starts when the callback starts, as the explainer says. If the tool's document is
+busy, the call waits before the callback starts. The caller has to wait too, but the entry doesn't
+include that time. Event Timing separates the two with {{PerformanceEntry/startTime}} and
+{{PerformanceEventTiming/processingStart}}. Does `"tool-call"` need the time when the call was made as
+well?
+
+Issue: Do the times need to be rounded further, the way Event Timing limits
+{{PerformanceEntry/duration}} to steps of 8 milliseconds? In webmcp#186, [one
+comment](https://github.com/webmachinelearning/webmcp/issues/186#issuecomment-7522318391) asks for
+coarse-grained telemetry, and
+[another](https://github.com/webmachinelearning/webmcp/issues/186#issuecomment-6413798793) asks to keep
+to timing that the page can already measure. The tool's own code can. Other scripts on the page can't do
+that easily today.
+
+</div>
+
+<h3 id="tool-call-cross-origin">Other documents and origins</h3>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+A call gets at most one entry, in the performance timeline of the document that registered the tool.
+Nothing is added to the timeline of the caller's document, the embedding document or any other document,
+whether or not they are [=same origin=] with the tool's document. Because of that:
+
+- a cross-origin caller learns nothing new. It can already time the promise that {{Tool/execute()}}
+  returned.
+
+- a page's own observers don't see calls to the tools of the frames it embeds. For a cross-origin
+  frame, the monitoring script has to run in the frame. For a same-origin frame, a script in the page
+  can also create an observer from the frame's own {{PerformanceObserver}}.
+
+{{PerformanceToolCallTiming/callerOrigin}} tells the tool's document which origin called, the way
+{{MessageEvent}}'s {{MessageEvent/origin}} does for a message. Today [[WEBMCP]] only accepts a call from
+two kinds of origin. One is the origin of the tool's document. The other is an origin that the tool's
+owner listed in {{ToolManagerRegisterToolOptions/exposedToOrigins}}. So the value comes from a list that
+the owner already has.
+
+Note: With [[WEBMCP]]'s current steps, {{PerformanceToolCallTiming/callerOrigin}} is never `"null"`.
+{{ToolManagerRegisterToolOptions/exposedToOrigins}} can't list an [=opaque origin=], and
+{{Tool/execute()}} rejects calls to a tool whose own document has an [=opaque origin=]. Chromium lets such
+a document call its own tool, and [webmcp#349](https://github.com/webmachinelearning/webmcp/issues/349)
+asks for the same in [[WEBMCP]]. The value would be `"null"` for that call.
+
+Issue: The explainer wants to make sure that no cross-site information is exposed. Is an origin that the
+tool's owner listed acceptable here? The WebML Community Group has
+[resolved](https://www.w3.org/2026/10/27-webmachinelearning-minutes.html#6070) to allow URL patterns or a
+wildcard in that list ([webmcp#317](https://github.com/webmachinelearning/webmcp/issues/317)), and then
+the value can be an origin that the owner never listed.
+[webmcp#191](https://github.com/webmachinelearning/webmcp/issues/191) asks for the same value in the
+callback, so it makes sense to decide the two together.
+
+</div>
+
+<h2 id="other-entries">Other entries</h2>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+The `"tool-call"` entry doesn't depend on the other two. {{Tool/execute()}} dispatches no input event,
+so a call has no `"event"` entry and doesn't count as an interaction. If `"agent-interaction"` is
+specified, {{PerformanceToolCallTiming}} would get the explainer's `interactionId` attribute, which links
+a call to the agent's turn. [Issue #1](https://github.com/WICG/agent-interaction-measurement/issues/1)
+asks for a signal that the user was watching. That belongs in `"agent-interaction"`, because it can change
+during a turn.
+
+Issue: How does an agent tell the browser when its turn starts and ends, and what does each origin see of
+a turn that spans several? These are the explainer's second and third open questions, and
+`"agent-interaction"` needs an answer to both.
+
+Issue(#2): How does an agent's turn relate to {{PerformanceEventTiming/interactionId}}, and does it count
+for Interaction to Next Paint? On existing entries `interactionId` is a number, and 0 means that there is
+none. The explainer's is opaque, or null.
+
+Issue: Is `"agent-outcome"` only a report, and never a performance entry? It depends on the user's
+consent, and it can arrive after the page is gone.
+
+</div>
+
+<h2 id="explainer-fields">Fields from the explainer</h2>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+The explainer lists more fields for `"tool-call"` than this draft defines. This table says which ones are
+missing and why.
+
+<table>
+  <thead>
+    <tr>
+      <th>Explainer field
+      <th>In this draft
+  <tbody>
+    <tr>
+      <td>`name`, `startTime`, `duration`, `status`
+      <td>Defined. `error` and `invalid-input` differ from the explainer, see [[#tool-call-status]].
+    <tr>
+      <td>`caller`, `callerOrigin`
+      <td>Defined for calls from a {{Document}}. The other callers need steps in [[WEBMCP]].
+    <tr>
+      <td>`toolOrigin`
+      <td>Left out. Only the document that registered the tool gets the entry, so it would always be
+      that document's own origin.
+    <tr>
+      <td>`declarative`
+      <td>Left out for now. [[WEBMCP]] has no execution steps for declarative tools.
+    <tr>
+      <td>`interactionId`
+      <td>Left out for now, because it comes from `"agent-interaction"`. In the explainer it is null when
+      there is no ID.
+    <tr>
+      <td>`agentBrand`, `model`
+      <td>Left out. They could help a site recognise a user who runs an uncommon agent or model. A
+      browser also only knows them for an agent it provides or a model it runs.
+    <tr>
+      <td>`agentToolAssessment`
+      <td>Left out. Only the agent can supply it.
+</table>
+
+Issue: The explainer wants `"tool-call"` to cover declarative tools too. The WebML Community Group
+[keeps them in an explainer](https://www.w3.org/2026/10/27-webmachinelearning-minutes.html#a122) for now,
+and [[WEBMCP]] has no steps for running one. What starts and ends the entry when the tool is a form?
+
+Issue: Without `agentToolAssessment` and `interactionId`, this version can't answer one of the
+explainer's questions, which is whether tools are understood and useful to the agent. Can that wait?
+
+</div>
+
+<h2 id="privacy">Privacy considerations</h2>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+This data doesn't help the user finish their task. It helps the site's owner improve the tools. The W3C
+Privacy Principles call that [ancillary
+use](https://www.w3.org/TR/privacy-principles/#dfn-ancillary-use), and this entry is an ancillary API
+that provides new information. For such an API the Principles ask [user agents to let people turn it
+off](https://www.w3.org/TR/privacy-principles/#principle-disabling-ancillary-apis-with-new-information).
+
+An entry only exists after something called one of the tools registered in the document. Loading a page
+doesn't produce one. Entries are gone when the document is gone. Until then every script in that document
+can read them, including third-party scripts that the page loads, and those scripts can send them
+anywhere.
+
+An entry never contains a tool's input, its output, the reason for an error or anything the user said
+to the agent.
+
+This is what an entry adds to what the code that registered the tool can already find out:
+
+<table>
+  <thead>
+    <tr>
+      <th>Attribute
+      <th>What that code can do today
+      <th>What is new
+  <tbody>
+    <tr>
+      <td>`name`
+      <td>It chose the name.
+      <td>Nothing.
+    <tr>
+      <td>`startTime`, `duration`
+      <td>Read {{Performance/now()}} in the callback.
+      <td>Nothing, except the time of a call that failed before the callback.
+    <tr>
+      <td>`status`
+      <td>See how its promise settled, and listen to the callback's
+      {{ToolExecuteCallbackOptions/signal}} for a cancellation.
+      <td>A call with input that couldn't be passed on, and a result that couldn't be sent back.
+    <tr>
+      <td>`caller`
+      <td>Notice a call that its own code didn't make.
+      <td>What kind of caller made it.
+    <tr>
+      <td>`callerOrigin`
+      <td>Know the list of origins it exposed the tool to.
+      <td>Which of them called.
+</table>
+
+A script that didn't register the tool can learn most of this today only if it replaces
+{{ToolManager/registerTool()}} before the tool is registered. For that script almost every row is new.
+Where the two events from [[#introduction]] still fire, it can also learn a tool's name, roughly when a
+call started and that a call was cancelled.
+
+An entry can say something about the user:
+
+- `name` can show what the user wanted from the site, such as a certain kind of appointment.
+
+- {{PerformanceEntry/duration}} can include the time that the user took to answer.
+
+- {{ToolCallStatus/"invalid-input"}} can help to tell agents or models apart by the mistakes they make.
+
+- A site that sees {{ToolCallerType/"browser-agent"}} knows that this user lets the browser's agent act
+  for them. A site that knows the browser can often guess which agent that is. A site that sees
+  {{ToolCallerType/"extension"}} knows that this user installed an extension that calls tools. Neither
+  value names the agent, its model or its version.
+
+- {{PerformanceToolCallTiming/callerOrigin}} tells the tool's owner which of the origins on its list
+  this user has open in the same tab.
+
+Issue: The [proposed Agentic Web Working Group
+charter](https://www.w3.org/2026/12/proposed-agenticweb-wg.html) says that measurement <span
+class="allow-2119">"must gather as little data as possible" and "must also reveal as little as possible
+about which agent or model the user runs"</span>. It also asks specifications to minimize what a site can
+learn about whether an agent or the user caused an invocation. A running callback already tells the page
+that something called its tool, and {{PerformanceToolCallTiming/caller}} adds what kind of caller it was.
+[A comment in webmcp#186](https://github.com/webmachinelearning/webmcp/issues/186#issuecomment-6413798793)
+asks if that is enough for page script, with the agent's brand and model left to delayed reports. Does
+{{PerformanceToolCallTiming/caller}} belong in an entry that page script can read, or only in delayed
+reports?
+
+Issue: How does a user turn this entry off, and can a page tell that it is off? If
+{{PerformanceObserver/supportedEntryTypes}} stays the same for everyone, a page only sees that no entries
+arrive. A user agent can also report {{ToolCallerType/"unknown"}} for any call. That only hides an agent if
+the user agent does the same for calls from pages.
+
+</div>
+
+<h2 id="security">Security considerations</h2>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+An entry is created in the document that registered the tool, from that document's clock. No other
+origin can read it. See [[#tool-call-clock]] and [[#tool-call-cross-origin]].
+
+A page can't use {{PerformanceToolCallTiming/caller}} to accept or refuse the call that an entry
+describes, because the entry arrives after the call has ended. It can use it for what comes next. A
+site could register a harmless tool, wait for an agent to call it and then treat that user differently.
+The proposed charter lists this kind of discrimination as a threat to analyze.
+
+</div>
+
+<h2 id="accessibility">Accessibility considerations</h2>
+
+<div class="non-normative">
+
+<em>This section is non-normative.</em>
+
+An entry changes nothing that the user sees or hears. Some people rely on an agent as assistive
+technology, and for them {{PerformanceToolCallTiming/caller}} can hint at a disability. See the issues in
+[[#privacy]]. The entry can also help them, because a site owner who sees that calls fail can fix the tool
+that they depend on.
+
+</div>
+
+<h2 id="acknowledgements" class="no-num">Acknowledgements</h2>
+
+This draft builds on Yoav Weiss's explainer, on the discussion in
+[webmcp#186](https://github.com/webmachinelearning/webmcp/issues/186) and on the issues that Idan Levin
+and Julien Bataille opened in this repository.

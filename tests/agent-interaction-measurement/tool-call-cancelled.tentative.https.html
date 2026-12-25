@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: calls that are cancelled</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-status">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/get-host-info.sub.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+const {HTTPS_NOTSAMESITE_ORIGIN} = get_host_info();
+
+for (const [description, settle] of Object.entries({
+  'is fulfilled': callback => callback.fulfil('late'),
+  'is rejected': callback => callback.reject(new Error('late')),
+})) {
+  tool_call_test(async t => {
+    const recorder = new EntryRecorder(t);
+    const callback = pendingCallback();
+    const tool = await addTool(t, callback.execute);
+    const controller = new AbortController();
+    const call = tool.execute({}, {signal: controller.signal});
+    await callback.started;
+    controller.abort();
+    // The cancellation can only reach the tool's document in a later task.
+    const endOfTask = blockMainThread(50);
+    await promise_rejects_dom(t, 'AbortError', call);
+    await callback.cancelled;
+    settle(callback);
+
+    const entry = await recorder.only();
+    assert_equals(entry.name, tool.name);
+    assert_equals(entry.status, 'cancelled');
+    assert_not_after(endOfTask, endOf(entry), 'the end of the entry');
+  }, `A call that is cancelled gets one entry, when its callback later ` +
+     `${description}`);
+}
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const controller = new AbortController();
+  const started = Promise.withResolvers();
+  const cancelled = Promise.withResolvers();
+  const tool = await addTool(t, (input, {signal}) => {
+    signal.onabort = () => {
+      cancelled.resolve(performance.now());
+      blockMainThread(30);
+    };
+    started.resolve();
+    return new Promise(() => {});
+  });
+  const call = tool.execute({}, {signal: controller.signal});
+  await started.promise;
+  controller.abort();
+  await promise_rejects_dom(t, 'AbortError', call);
+  const listenerStarted = await cancelled.promise;
+
+  const entry = await recorder.only();
+  assert_equals(entry.status, 'cancelled');
+  assert_not_after(endOf(entry), listenerStarted, 'the end of the entry');
+}, 'The entry of a cancelled call ends before the abort listeners run');
+
+for (const {description, settle, status} of [
+  {description: 'is fulfilled', settle: () => 'done', status: 'success'},
+  {description: 'is rejected', settle: () => Promise.reject(),
+   status: 'error'},
+]) {
+  tool_call_test(async t => {
+    const recorder = new EntryRecorder(t);
+    const controller = new AbortController();
+    const tool = await addTool(t, () => {
+      // The cancellation can only reach this document in a later task.
+      controller.abort();
+      return settle();
+    });
+    await promise_rejects_dom(
+        t, 'AbortError', tool.execute({}, {signal: controller.signal}));
+    const entry = await recorder.only();
+    assert_equals(entry.name, tool.name);
+    assert_equals(entry.status, status);
+  }, `A callback that ${description} before the cancellation arrives gives ` +
+     `"${status}"`);
+}
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const callback = pendingCallback();
+  const tool = await addTool(t, callback.execute);
+  const controller = new AbortController();
+  const call = tool.execute({}, {signal: controller.signal});
+  controller.abort();
+  const free = blockMainThread(30);
+  await promise_rejects_dom(t, 'AbortError', call);
+  await callback.cancelled;
+  const entry = await recorder.only();
+  assert_equals(entry.name, tool.name);
+  assert_equals(entry.status, 'cancelled');
+  assert_not_after(free, entry.startTime, 'the start of the entry');
+}, 'A call that is aborted before its callback starts gets one entry');
+
+for (const [site, origin] of [['same-origin', self.origin],
+                              ['cross-site', HTTPS_NOTSAMESITE_ORIGIN]]) {
+  for (const [description, leave] of Object.entries({
+    'is removed': iframe => iframe.remove(),
+    'navigates away': iframe => iframe.src = '/common/blank.html',
+    'aborts the call': iframe => sendCommand(iframe, 'abort'),
+  })) {
+    tool_call_test(async t => {
+      const recorder = new EntryRecorder(t);
+      const callback = pendingCallback();
+      const iframe = await addFrame(t, origin);
+      const name = await registerTool(
+          t, callback.execute, {exposedToOrigins: [origin]});
+      const call =
+          sendCommand(iframe, 'call', {name, parentOrigin: self.origin});
+      call.catch(() => {});
+      await Promise.race([callback.started, call]);
+      leave(iframe);
+      await callback.cancelled;
+      const entry = await recorder.only();
+      assert_equals(entry.name, name);
+      assert_equals(entry.status, 'cancelled');
+    }, `A call from a ${site} frame is cancelled when the frame ` +
+       `${description}`);
+  }
+}
+</script>

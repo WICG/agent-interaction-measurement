@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: calls that succeed</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-status">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/get-host-info.sub.js"></script>
+<script src="resources/tool-call-helpers.js"></script>
+<body>
+<script>
+'use strict';
+
+const {HTTPS_NOTSAMESITE_ORIGIN} = get_host_info();
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  let started, settled;
+  const tool = await addTool(t, async () => {
+    started = performance.now();
+    await new Promise(resolve => t.step_timeout(resolve, 30));
+    settled = performance.now();
+    return 'done';
+  });
+  const before = performance.now();
+  assert_equals(await tool.execute(), 'done');
+  const after = performance.now();
+
+  const entry = await recorder.only();
+  assert_equals(entry.entryType, 'tool-call');
+  assert_equals(entry.name, tool.name);
+  assert_equals(entry.status, 'success');
+  assert_not_after(before, entry.startTime, 'the entry starts after the call');
+  assert_not_after(entry.startTime, started,
+                   'the entry starts before the callback');
+  assert_not_after(settled, endOf(entry),
+                   'the entry ends after the callback settles');
+  assert_not_after(endOf(entry), after,
+                   'the entry ends before the caller gets the result');
+}, 'A call that succeeds gets an entry that lasts as long as the callback');
+
+for (const structured of [false, true]) {
+  const kind = structured ? 'without' : 'with';
+  for (const [description, value] of Object.entries({
+    'nothing': undefined,
+    'null': null,
+    'a string': 'result',
+    'an object': {a: [1, 2]},
+  })) {
+    tool_call_test(async t => {
+      const recorder = new EntryRecorder(t);
+      const tool = await addTool(t, () => value, {structured});
+      await tool.execute();
+      const entry = await recorder.only();
+      assert_equals(entry.name, tool.name);
+      assert_equals(entry.status, 'success');
+    }, `A callback that returns ${description} succeeds, for a tool ${kind} ` +
+       `natural language properties`);
+  }
+}
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const iframe = await addFrame(t, HTTPS_NOTSAMESITE_ORIGIN);
+  // A directory handle can be sent, but only its own origin can receive it.
+  const name = await registerTool(t, () => navigator.storage.getDirectory(), {
+    structured: true,
+    exposedToOrigins: [HTTPS_NOTSAMESITE_ORIGIN],
+  });
+  await promise_rejects_dom(
+      t, 'DataCloneError',
+      sendCommand(iframe, 'call', {name, parentOrigin: self.origin}));
+  const entry = await recorder.only();
+  assert_equals(entry.name, name);
+  assert_equals(entry.status, 'success');
+}, 'A callback whose result only the caller cannot read succeeds');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const settle = [];
+  const allStarted = Promise.withResolvers();
+  const tool = await addTool(t, ({order}) => {
+    const {promise, resolve} = Promise.withResolvers();
+    settle[order] = resolve;
+    if (settle.length === 3) {
+      allStarted.resolve();
+    }
+    return promise;
+  });
+  const calls = [0, 1, 2].map(order => tool.execute({order}));
+  await allStarted.promise;
+  for (const order of [2, 0, 1]) {
+    settle[order](order);
+    await calls[order];
+  }
+
+  const entries = await recorder.all();
+  assert_array_equals(entries.map(entry => entry.name),
+                      [tool.name, tool.name, tool.name]);
+  assert_array_equals(entries.map(entry => entry.status),
+                      ['success', 'success', 'success']);
+  const lastStart = Math.max(...entries.map(entry => entry.startTime));
+  for (const entry of entries) {
+    assert_not_after(lastStart, endOf(entry), 'the calls overlap');
+  }
+}, 'Calls to the same tool that overlap get an entry each');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const registration = new AbortController();
+  const callback = pendingCallback();
+  const tool =
+      await addTool(t, callback.execute, {signal: registration.signal});
+  const call = tool.execute();
+  await callback.started;
+  registration.abort();
+  callback.fulfil('done');
+  assert_equals(await call, 'done');
+  const entry = await recorder.only();
+  assert_equals(entry.name, tool.name);
+  assert_equals(entry.status, 'success');
+}, 'A tool that is unregistered during a call still gets its entry');
+
+tool_call_test(async t => {
+  const recorder = new EntryRecorder(t);
+  const inner = await addTool(t, () => 'inner');
+  const outer = await addTool(t, () => inner.execute());
+  assert_equals(await outer.execute(), 'inner');
+  const entries = await recorder.all();
+  assert_array_equals(entries.map(entry => entry.name).sort(),
+                      [inner.name, outer.name].sort());
+  const [innerEntry, outerEntry] = [inner, outer].map(
+      tool => entries.find(entry => entry.name === tool.name));
+  assert_not_after(outerEntry.startTime, innerEntry.startTime, 'starts');
+  assert_not_after(endOf(innerEntry), endOf(outerEntry), 'ends');
+}, 'A tool that calls another tool gives two entries');
+</script>

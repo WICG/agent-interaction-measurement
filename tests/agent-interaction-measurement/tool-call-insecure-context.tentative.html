@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Agent Interaction Measurement: no "tool-call" entries in an insecure context</title>
+<link rel="help" href="https://wicg.github.io/agent-interaction-measurement/#tool-call-timeline">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+'use strict';
+
+test(() => {
+  assert_false(isSecureContext, 'this test needs an insecure context');
+  assert_false(
+      PerformanceObserver.supportedEntryTypes.includes('tool-call'));
+  assert_false('PerformanceToolCallTiming' in self);
+}, 'An insecure context has neither the entry type nor its interface');
+</script>
